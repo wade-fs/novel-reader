@@ -16,6 +16,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.FormBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONTokener
@@ -137,6 +138,38 @@ object WebNovelFetcher {
     }
 
     /**
+     * 愛下電子書的完整章節清單：`POST {origin}/novel/html`，表單 bid=書號，回傳 `<li><a>` 片段。
+     * 這是阻塞呼叫，必須在背景執行緒呼叫；失敗回傳 null。
+     */
+    fun fetchIxdzsCatalog(pageUrl: String): String? {
+        val (endpoint, bookId) = WebNovelParser.ixdzsCatalogRequest(pageUrl) ?: return null
+        return try {
+            val builder = Request.Builder()
+                .url(endpoint)
+                .header("User-Agent", BROWSER_USER_AGENT)
+                .header("Referer", pageUrl)
+                .header("X-Requested-With", "XMLHttpRequest")
+                .post(FormBody.Builder().add("bid", bookId).build())
+            try {
+                val cookie = CookieManager.getInstance().getCookie(endpoint)
+                if (!cookie.isNullOrBlank()) builder.header("Cookie", cookie)
+            } catch (_: Exception) {
+            }
+            client.newCall(builder.build()).execute().use { response ->
+                if (!response.isSuccessful) return null
+                val body = WebNovelParser.decodeHtmlBytes(
+                    response.body?.bytes() ?: ByteArray(0),
+                    response.header("Content-Type")
+                )
+                if (body.contains("/p") && body.contains("<a")) body else null
+            }
+        } catch (e: Exception) {
+            e.printStackTrace()
+            null
+        }
+    }
+
+    /**
      * 將已取得的目錄頁（或單章頁）HTML 解析並存入本機 WebBookStore，回傳可直接加入書單的結果
      */
     fun saveParsedHtmlAsBook(
@@ -145,7 +178,14 @@ object WebNovelFetcher {
         pageUrl: String,
         preferWebView: Boolean
     ): WebBookImportResult {
-        val parsedToc = WebNovelParser.parseToc(html, pageUrl)
+        // 愛下電子書的目錄頁只內嵌抽樣目錄（會漏章、章序跳號），完整章節表要另外 POST 取得
+        var catalogHtml: String? = null
+        if (WebNovelParser.ixdzsCatalogRequest(pageUrl) != null) {
+            catalogHtml = fetchIxdzsCatalog(pageUrl)
+                ?: return WebBookImportResult.Error("無法取得完整章節目錄，請稍後再試")
+        }
+
+        val parsedToc = WebNovelParser.parseToc(html, pageUrl, catalogHtml)
         val bookId = WebBookStore.generateBookId(pageUrl)
         val bookDir = File(context.filesDir, bookId)
 

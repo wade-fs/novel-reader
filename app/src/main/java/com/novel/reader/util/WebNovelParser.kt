@@ -28,7 +28,7 @@ data class ParsedWebBook(
 
 /**
  * 網頁小說 HTML 解析器：
- * - 專屬支援：飄天文學 (piaotia.com)、小說狂人 (czbooks.net)、UU看書 (uukanshu.cc)
+ * - 專屬支援：飄天文學 (piaotia.com)、小說狂人 (czbooks.net)、UU看書 (uukanshu.cc)、愛下電子書 (ixdzs.tw)
  * - 通用啟發式備援：適用多數靜態／動態中文小說網站
  * - 自動偵測編碼 (UTF-8 / GB18030 / GBK / Big5) 並過濾網站廣告字句
  */
@@ -49,7 +49,8 @@ object WebNovelParser {
     private val AD_TEXT_PATTERNS = listOf(
         Regex("""\{?\s*飘天文学[^\n]*?(?:感谢|动力|piaotia)[^\n]*\}?""", RegexOption.IGNORE_CASE),
         Regex("""\{?\s*飄天文學[^\n]*?(?:感謝|動力|piaotia)[^\n]*\}?""", RegexOption.IGNORE_CASE),
-        Regex("""(?:www\.)?(?:piaotia|czbooks|uukanshu)\.[a-z]+""", RegexOption.IGNORE_CASE),
+        Regex("""(?:www\.)?(?:piaotia|czbooks|uukanshu|ixdzs)\.[a-z]+""", RegexOption.IGNORE_CASE),
+        Regex("""^.*愛下電子書.*$"""),
         Regex("""^.*(?:請收藏本站|请收藏本站|天才一秒記住|天才一秒记住|一秒記住|一秒记住).*$"""),
         Regex("""^.*(?:章節報錯|章节报错|點此舉報|点此举报|手機用戶請瀏覽|手机用户请浏览).*$"""),
         Regex("""^.*(?:本章未完|請點擊下一頁繼續閱讀|请点击下一页继续阅读|請點選下一頁).*$"""),
@@ -67,7 +68,7 @@ object WebNovelParser {
         Regex("""无弹窗.*$"""),
         Regex("""目錄.*$"""),
         Regex("""目录.*$"""),
-        Regex("""\s*[-_|｜]\s*(?:飄天文學|飘天文学|PT文學|PT文学|小說狂人|小说狂人|UU看書|UU看书|czbooks|uukanshu).*$""", RegexOption.IGNORE_CASE),
+        Regex("""\s*[-_|｜]\s*(?:飄天文學|飘天文学|PT文學|PT文学|小說狂人|小说狂人|UU看書|UU看书|愛下電子書|czbooks|uukanshu|ixdzs).*$""", RegexOption.IGNORE_CASE),
         Regex("""\s*[-_|｜]\s*[^-_｜|]*小說網.*$"""),
         Regex("""\s*[-_|｜]\s*[^-_｜|]*小说网.*$""")
     )
@@ -132,9 +133,10 @@ object WebNovelParser {
     }
 
     /**
-     * 解析書籍目錄頁 HTML，抽出書名與所有章節連結
+     * 解析書籍目錄頁 HTML，抽出書名與所有章節連結。
+     * [catalogHtml] 為網站另以 AJAX 提供的完整章節清單片段（目前只有愛下電子書需要，見 [ixdzsCatalogRequest]）。
      */
-    fun parseToc(html: String, baseUrl: String): ParsedWebBook {
+    fun parseToc(html: String, baseUrl: String, catalogHtml: String? = null): ParsedWebBook {
         val doc = Jsoup.parse(html, baseUrl)
         val host = WebAdBlocker.extractHost(baseUrl) ?: ""
 
@@ -144,6 +146,7 @@ object WebNovelParser {
             host.contains("piaotia") -> parsePiaotiaToc(doc)
             host.contains("czbooks") -> parseCzbooksToc(doc)
             host.contains("uukanshu") -> parseUukanshuToc(doc)
+            isIxdzsHost(host) -> parseIxdzsToc(doc, baseUrl, catalogHtml)
             else -> emptyList()
         }.ifEmpty {
             parseGenericToc(doc, baseUrl)
@@ -199,6 +202,7 @@ object WebNovelParser {
                 host.contains("piaotia") -> "飄天文學"
                 host.contains("czbooks") -> "小說狂人"
                 host.contains("uukanshu") -> "UU看書"
+                isIxdzsHost(host) -> "愛下電子書"
                 else -> host
             }
             tags.add(siteLabel)
@@ -374,6 +378,55 @@ object WebNovelParser {
         return result
     }
 
+    private val IXDZS_BOOK_URL_REGEX = Regex("""^(https?://[^/]+)/read/(\d+)(?:/|/index\.html)?(?:[?#].*)?$""", RegexOption.IGNORE_CASE)
+    private val IXDZS_CHAPTER_PATH_REGEX = Regex("""/read/(\d+)/p(\d+)\.html""", RegexOption.IGNORE_CASE)
+
+    fun isIxdzsHost(host: String): Boolean = host == "ixdzs.tw" || host.contains("ixdzs")
+
+    /**
+     * 愛下電子書的目錄頁只內嵌「最新 20 章」與一份抽樣目錄（前幾十章連續，之後每隔 27 章抽一章）；
+     * 完整章節清單要等使用者按「查看完整章節目錄」才由 `POST {origin}/novel/html`（表單 bid=書號）載入。
+     * 回傳 (請求網址, 書號)；不是愛下電子書的目錄頁則回傳 null。
+     */
+    fun ixdzsCatalogRequest(pageUrl: String): Pair<String, String>? {
+        val m = IXDZS_BOOK_URL_REGEX.matchEntire(pageUrl.trim()) ?: return null
+        if (!isIxdzsHost(WebAdBlocker.extractHost(pageUrl) ?: return null)) return null
+        return "${m.groupValues[1]}/novel/html" to m.groupValues[2]
+    }
+
+    /**
+     * 愛下電子書章節網址為 /read/書號/p章序.html，以章序遞增排序（站上標題的章號偶有手誤，不能拿來排序）。
+     * 有 [catalogHtml]（完整清單）就用它；否則退回頁面內嵌的抽樣目錄，那份是不完整的。
+     */
+    private fun parseIxdzsToc(doc: Document, baseUrl: String, catalogHtml: String?): List<ParsedWebChapterRef> {
+        val bookId = IXDZS_BOOK_URL_REGEX.matchEntire(baseUrl.trim())?.groupValues?.get(2)
+            ?: IXDZS_CHAPTER_PATH_REGEX.find(baseUrl)?.groupValues?.get(1)
+        val links: List<Element> = if (!catalogHtml.isNullOrBlank()) {
+            Jsoup.parseBodyFragment(catalogHtml, baseUrl).select("a[href]")
+        } else {
+            doc.select("ul.u-chapter a[href]")
+        }
+
+        val byOrder = sortedMapOf<Int, Pair<String, String>>()
+        for (a in links) {
+            val absUrl = a.absUrl("href").trim()
+            val m = IXDZS_CHAPTER_PATH_REGEX.find(absUrl) ?: continue
+            if (bookId != null && m.groupValues[1] != bookId) continue
+            val text = a.text().trim()
+            if (text.isBlank()) continue
+            byOrder.putIfAbsent(m.groupValues[2].toInt(), text to absUrl)
+        }
+        return byOrder.values.mapIndexed { idx, (title, url) ->
+            ParsedWebChapterRef(
+                volumeIndex = 1,
+                volumeName = "正文",
+                chapterNumber = idx + 1,
+                title = title,
+                url = url
+            )
+        }
+    }
+
     /**
      * 通用目錄啟發式解析：找出頁面中章節連結最密集的容器並按順序抽出
      */
@@ -445,6 +498,7 @@ object WebNovelParser {
             host.contains("piaotia") -> parsePiaotiaChapterBody(doc)
             host.contains("czbooks") -> parseCzbooksChapterBody(doc)
             host.contains("uukanshu") -> parseUukanshuChapterBody(doc)
+            isIxdzsHost(host) -> parseIxdzsChapterBody(doc)
             else -> emptyList()
         }.ifEmpty {
             parseGenericChapterBody(doc)
@@ -466,6 +520,7 @@ object WebNovelParser {
         val raw = when {
             host.contains("czbooks") -> doc.selectFirst("div.name, .chapter-detail .name, h1")?.text()
             host.contains("uukanshu") -> doc.selectFirst("h1.readTitle, .bookname h1, h1")?.text()
+            isIxdzsHost(host) -> doc.selectFirst("article.page-content > h2, article h2")?.text()
             host.contains("piaotia") -> {
                 val h1 = doc.selectFirst("h1")?.clone()
                 h1?.select("a")?.remove() // 飄天 H1 內會包著書名連結 <a href="...">書名</a>
@@ -501,6 +556,12 @@ object WebNovelParser {
         val copy = el.clone()
         copy.select("script, style, noscript, iframe, .ad, .ads, ins").remove()
         return extractParagraphsFromElement(copy)
+    }
+
+    /** 愛下電子書：正文是 article.page-content > section 內的 <p>；同層的書名/作者列與廣告區塊都不是正文 */
+    private fun parseIxdzsChapterBody(doc: Document): List<String> {
+        val section = doc.selectFirst("article.page-content section") ?: return emptyList()
+        return section.select("p").map { it.text() }
     }
 
     private fun parseUukanshuChapterBody(doc: Document): List<String> {

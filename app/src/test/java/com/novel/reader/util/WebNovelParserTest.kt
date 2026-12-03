@@ -164,4 +164,97 @@ class WebNovelParserTest {
         assertEquals("星艦引擎發出低沉轟鳴。", chapter.bodyParagraphs[0])
         assertEquals("艦橋上的星圖緩緩展開。", chapter.bodyParagraphs[1])
     }
+
+    // ---- 愛下電子書 (ixdzs.tw) ----
+
+    /** 真實頁面結構：最新章節倒序 + 抽樣目錄（前幾章連續，之後跳號）。完整清單要另外 POST /novel/html */
+    private val ixdzsTocHtml = """
+        <html><head>
+          <meta property="og:novel:book_name" content="老登！我鬼火停玄武門外安全嗎！" />
+          <meta property="og:novel:author" content="雲間燉星辰" />
+          <meta property="og:novel:status" content="連載中" />
+          <title>老登！我鬼火停玄武門外安全嗎！－雲間燉星辰（主角：張紹欽）｜線上看－愛下電子書</title>
+        </head><body>
+          <div class="n-text"><h1>老登！我鬼火停玄武門外安全嗎！</h1></div>
+          <ul class="u-chapter cfirst">
+            <li><a href="/read/645209/p10.html">第10章:最新</a></li><li><a href="/read/645209/p9.html">第9章:次新</a></li>
+          </ul>
+          <div class="clist" id="a-list"><ul class="u-chapter">
+            <li><a href="/read/645209/p1.html">第1章：一條龍服務</a></li><li><a href="/read/645209/p2.html">第2章：二</a></li>
+            <li><a href="/read/645209/p5.html">第5章：五</a></li><li><a href="/read/645209/p8.html">第8章：八</a></li>
+          </ul></div>
+        </body></html>
+    """.trimIndent()
+
+    private fun ixdzsCatalog(order: List<Int>, titleOf: (Int) -> String = { "第${it}章：標題$it" }) =
+        order.joinToString("") { """<li><a href="/read/645209/p$it.html">${titleOf(it)}</a></li>""" }
+
+    @Test
+    fun testIxdzsTocUsesFullCatalogInOrderWithoutJumps() {
+        val catalog = ixdzsCatalog((1..10).toList())
+        val book = WebNovelParser.parseToc(ixdzsTocHtml, "https://ixdzs.tw/read/645209/", catalog)
+
+        assertEquals("老登！我鬼火停玄武門外安全嗎！", book.title)
+        assertEquals("雲間燉星辰", book.metadata.author)
+        assertEquals(10, book.chapters.size)
+        assertEquals((1..10).toList(), book.chapters.map { it.chapterNumber })
+        assertEquals((1..10).map { "https://ixdzs.tw/read/645209/p$it.html" }, book.chapters.map { it.url })
+    }
+
+    @Test
+    fun testIxdzsTocSortsByPageNumberNotByTitleNumber() {
+        // 站上真有章號手誤的標題（例如 p161 的標題寫「第191章」、p759 寫「第七百五十九貫」）
+        val catalog = ixdzsCatalog(listOf(3, 1, 2)) { n -> if (n == 2) "第191章：手誤" else "第${n}章：標題$n" } +
+            """<li><a href="/read/999/p4.html">別的書</a></li>"""
+        val book = WebNovelParser.parseToc(ixdzsTocHtml, "https://ixdzs.tw/read/645209/", catalog)
+
+        assertEquals(listOf("p1", "p2", "p3"), book.chapters.map { it.url.substringAfterLast('/').removeSuffix(".html") })
+        assertEquals("第191章：手誤", book.chapters[1].title)
+    }
+
+    @Test
+    fun testIxdzsTocWithoutCatalogIsStillAscendingAndDeduplicated() {
+        val book = WebNovelParser.parseToc(ixdzsTocHtml, "https://ixdzs.tw/read/645209/")
+        val numbers = book.chapters.map { it.url.substringAfterLast("/p").removeSuffix(".html").toInt() }
+        assertEquals(listOf(1, 2, 5, 8, 9, 10), numbers)
+        assertEquals((1..6).toList(), book.chapters.map { it.chapterNumber })
+    }
+
+    @Test
+    fun testIxdzsCatalogRequest() {
+        assertEquals(
+            "https://ixdzs.tw/novel/html" to "645209",
+            WebNovelParser.ixdzsCatalogRequest("https://ixdzs.tw/read/645209/")
+        )
+        assertEquals(
+            "https://ixdzs.tw/novel/html" to "645209",
+            WebNovelParser.ixdzsCatalogRequest("https://ixdzs.tw/read/645209")
+        )
+        assertNull(WebNovelParser.ixdzsCatalogRequest("https://ixdzs.tw/read/645209/p1.html"))
+        assertNull(WebNovelParser.ixdzsCatalogRequest("https://www.piaotia.com/html/3/3759/"))
+        assertNull(WebNovelParser.ixdzsCatalogRequest("https://example.com/read/645209/"))
+    }
+
+    @Test
+    fun testParseIxdzsChapterKeepsOnlyStoryParagraphs() {
+        val chapterHtml = """
+            <html><head><title>第300章：顏老頭！接著！_老登！我鬼火停玄武門外安全嗎！_繁體免費線上看-愛下電子書</title></head><body>
+              <article class="page-content">
+                <h2>第300章：顏老頭！接著！</h2>
+                <div class="chapter-meta"><a href="/read/645209/">《老登！我鬼火停玄武門外安全嗎！》</a><span>·</span><a href="/author/x">雲間燉星辰</a></div>
+                <section>
+                  <div id="supr-1" class="abg"></div>
+                  <script>AotterTrek('suprAd', { selector: '#supr-1' });</script>
+                  <p>說完就扛著滑翔機面朝北方縱身一躍。</p><p>「老爺說的真好！」</p>
+                </section>
+                <div id="cf-top-feed-box"></div>
+              </article>
+              <div class="chapter-act"><a href="/read/645209/p301.html" class="chapter-paging chapter-next">下一章</a></div>
+            </body></html>
+        """.trimIndent()
+
+        val chapter = WebNovelParser.parseChapter(chapterHtml, "https://ixdzs.tw/read/645209/p300.html")
+        assertEquals("第300章：顏老頭！接著！", chapter.title)
+        assertEquals(listOf("說完就扛著滑翔機面朝北方縱身一躍。", "「老爺說的真好！」"), chapter.bodyParagraphs)
+    }
 }
