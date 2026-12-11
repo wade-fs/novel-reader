@@ -54,6 +54,8 @@ sealed class WebBookImportResult {
  */
 object WebNovelFetcher {
 
+    private const val MAX_CHAPTER_PAGES = 10
+
     private const val BROWSER_USER_AGENT =
         "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
 
@@ -114,12 +116,32 @@ object WebNovelFetcher {
         }
     }
 
+    internal suspend fun fetchHtmlWithSchemeFallback(
+        rawUrl: String,
+        fetchSingle: suspend (String) -> WebHtmlFetchResult
+    ): WebHtmlFetchResult {
+        val candidates = WebNovelParser.buildCandidateUrls(rawUrl)
+        if (candidates.isEmpty()) {
+            return WebHtmlFetchResult.Error("網址格式無效")
+        }
+        var lastError: WebHtmlFetchResult.Error? = null
+        for (candidate in candidates) {
+            when (val res = fetchSingle(candidate)) {
+                is WebHtmlFetchResult.Success,
+                is WebHtmlFetchResult.NeedsInteractiveWebView -> return res
+                is WebHtmlFetchResult.Error -> lastError = res
+            }
+        }
+        return lastError ?: WebHtmlFetchResult.Error("連線失敗")
+    }
+
     /**
      * 嘗試直接匯入一個網路小說網址（目錄頁或單章頁）。
+     * 若輸入網址未帶協定，會依序嘗試 https:// 與 http://；
      * 若網站需要互動驗證或 JS 渲染，回傳 NeedsInteractiveWebView 讓 UI 開啟防廣告瀏覽器。
      */
     suspend fun importFromUrlDirect(context: Context, url: String): WebBookImportResult = withContext(Dispatchers.IO) {
-        when (val fetch = fetchHtmlDirect(url)) {
+        when (val fetch = fetchHtmlWithSchemeFallback(url) { candidate -> fetchHtmlDirect(candidate) }) {
             is WebHtmlFetchResult.NeedsInteractiveWebView -> {
                 WebBookImportResult.NeedsInteractiveWebView(fetch.url, fetch.reason)
             }
@@ -172,7 +194,7 @@ object WebNovelFetcher {
     /**
      * 將已取得的目錄頁（或單章頁）HTML 解析並存入本機 WebBookStore，回傳可直接加入書單的結果
      */
-    fun saveParsedHtmlAsBook(
+    suspend fun saveParsedHtmlAsBook(
         context: Context,
         html: String,
         pageUrl: String,
@@ -210,9 +232,21 @@ object WebNovelFetcher {
             )
         }
 
-        // 若不是目錄頁，嘗試當作單一章節匯入
-        val parsedChapter = WebNovelParser.parseChapter(html, pageUrl)
-        if (parsedChapter.bodyParagraphs.isNotEmpty()) {
+        // 若不是目錄頁，嘗試當作單一章節匯入（含自動追蹤並合併同章續頁）
+        val initialChapter = WebNovelParser.parseChapter(html, pageUrl)
+        if (initialChapter.bodyParagraphs.isNotEmpty()) {
+            val mergedResult = fetchAndMergeChapterPages(
+                initialHtml = html,
+                initialUrl = pageUrl,
+                fallbackTitle = initialChapter.title,
+                nextChapterUrl = null
+            ) { nextUrl ->
+                fetchSinglePageHtml(context, nextUrl, preferWebView)
+            }
+            val parsedChapter = when (mergedResult) {
+                is MultiPageChapterResult.Success -> mergedResult.content
+                else -> initialChapter
+            }
             val cacheFile = WebBookStore.getCachedChapterFile(bookDir, 1)
             WebBookStore.saveCachedChapter(cacheFile, parsedChapter)
             val singleChapter = Chapter(
@@ -251,24 +285,140 @@ object WebNovelFetcher {
         )
     }
 
+    internal sealed class MultiPageChapterResult {
+        data class Success(val content: ChapterContent, val pageCount: Int) : MultiPageChapterResult()
+        data class NeedsInteractiveVerification(val url: String) : MultiPageChapterResult()
+        data class Error(val message: String) : MultiPageChapterResult()
+    }
+
+    internal suspend fun fetchAndMergeChapterPages(
+        initialHtml: String,
+        initialUrl: String,
+        fallbackTitle: String,
+        nextChapterUrl: String? = null,
+        maxPages: Int = MAX_CHAPTER_PAGES,
+        fetchPage: suspend (String) -> WebHtmlFetchResult
+    ): MultiPageChapterResult {
+        val firstPage = WebNovelParser.parseChapter(initialHtml, initialUrl, fallbackTitle)
+        if (firstPage.bodyParagraphs.isEmpty()) {
+            return MultiPageChapterResult.NeedsInteractiveVerification(initialUrl)
+        }
+
+        val pages = mutableListOf(firstPage)
+        val visited = hashSetOf(WebNovelParser.normalizeUrlForCompare(initialUrl))
+        var currentHtml = initialHtml
+        var currentUrl = initialUrl
+
+        while (pages.size < maxPages) {
+            val nextUrl = WebNovelParser.findNextSameChapterPageUrl(
+                html = currentHtml,
+                currentUrl = currentUrl,
+                firstPageUrl = initialUrl,
+                nextChapterUrl = nextChapterUrl
+            ) ?: break
+
+            val normNext = WebNovelParser.normalizeUrlForCompare(nextUrl)
+            if (!visited.add(normNext)) break
+
+            var fetchRes = fetchPage(nextUrl)
+            if (fetchRes is WebHtmlFetchResult.Error) {
+                fetchRes = fetchPage(nextUrl)
+            }
+
+            when (fetchRes) {
+                is WebHtmlFetchResult.Success -> {
+                    val pageContent = WebNovelParser.parseChapter(fetchRes.html, fetchRes.finalUrl, firstPage.title)
+                    if (pageContent.bodyParagraphs.isEmpty()) {
+                        return MultiPageChapterResult.NeedsInteractiveVerification(nextUrl)
+                    }
+                    pages.add(pageContent)
+                    visited.add(WebNovelParser.normalizeUrlForCompare(fetchRes.finalUrl))
+                    currentHtml = fetchRes.html
+                    currentUrl = fetchRes.finalUrl
+                }
+                is WebHtmlFetchResult.NeedsInteractiveWebView -> {
+                    return MultiPageChapterResult.NeedsInteractiveVerification(fetchRes.url)
+                }
+                is WebHtmlFetchResult.Error -> {
+                    return MultiPageChapterResult.Error("章節第 ${pages.size + 1} 頁載入失敗：${fetchRes.message}")
+                }
+            }
+        }
+
+        val merged = WebNovelParser.mergeChapterPages(pages, fallbackTitle)
+        return MultiPageChapterResult.Success(merged, pages.size)
+    }
+
+    private suspend fun fetchSinglePageHtml(
+        context: Context,
+        url: String,
+        preferWebView: Boolean
+    ): WebHtmlFetchResult {
+        if (!preferWebView) {
+            val direct = fetchHtmlDirect(url)
+            if (direct is WebHtmlFetchResult.Success) {
+                return direct
+            }
+        }
+        return fetchHtmlViaSessionWebView(context, url, timeoutMs = 12_000L)
+    }
+
     /**
-     * 抓取單一章節內容（先讀本機快取 -> 直連 OkHttp -> 若受保護則用防廣告 WebView session 靜默載入）。
-     * 若仍觸發互動驗證，回傳 null 並由呼叫端決定是否彈出可見驗證視窗。
+     * 從已取得的章節第 1 頁 HTML 出發，自動續抓同章剩餘分頁、合併後寫入本機快取。
+     */
+    suspend fun completeChapterFromInitialHtml(
+        context: Context,
+        initialHtml: String,
+        initialUrl: String,
+        chapter: Chapter,
+        bookDir: File?,
+        preferWebView: Boolean,
+        nextChapterUrl: String? = null
+    ): ChapterFetchOutcome {
+        val merged = fetchAndMergeChapterPages(
+            initialHtml = initialHtml,
+            initialUrl = initialUrl,
+            fallbackTitle = chapter.title,
+            nextChapterUrl = nextChapterUrl
+        ) { nextUrl ->
+            fetchSinglePageHtml(context, nextUrl, preferWebView)
+        }
+        return when (merged) {
+            is MultiPageChapterResult.Success -> {
+                val cacheFile = bookDir?.let { WebBookStore.getCachedChapterFile(it, chapter.chapterNumber) }
+                if (cacheFile != null) {
+                    withContext(Dispatchers.IO) { WebBookStore.saveCachedChapter(cacheFile, merged.content) }
+                }
+                ChapterFetchOutcome.Success(merged.content, cacheFile)
+            }
+            is MultiPageChapterResult.NeedsInteractiveVerification -> {
+                ChapterFetchOutcome.NeedsInteractiveVerification(merged.url, chapter)
+            }
+            is MultiPageChapterResult.Error -> {
+                ChapterFetchOutcome.Error(merged.message)
+            }
+        }
+    }
+
+    /**
+     * 抓取單一章節內容（先讀本機快取 -> 直連 OkHttp -> 若受保護則用防廣告 WebView session 靜默載入），
+     * 若章節內包含同章續頁（如 1/2, 2/2），會自動追蹤並合併為完整單章再快取。
      */
     suspend fun fetchChapterWithCache(
         context: Context,
         chapter: Chapter,
         bookDir: File?,
-        preferWebView: Boolean = false
+        preferWebView: Boolean = false,
+        nextChapterUrl: String? = null
     ): ChapterFetchOutcome {
         val remoteUrl = chapter.remoteUrl
             ?: return ChapterFetchOutcome.Error("章節缺少遠端網址")
 
-        // 1. 檢查本機快取
+        // 1. 檢查本機快取（若舊版曾快取到帶有 (1/2) 標記的殘缺半章，自動失效重抓）
         val cacheFile = bookDir?.let { WebBookStore.getCachedChapterFile(it, chapter.chapterNumber) }
         if (cacheFile != null) {
             val cached = withContext(Dispatchers.IO) { WebBookStore.readCachedChapter(cacheFile) }
-            if (cached != null) {
+            if (cached != null && !WebNovelParser.hasIncompletePageIndicator(cached.title)) {
                 return ChapterFetchOutcome.Success(cached, cacheFile)
             }
         }
@@ -277,14 +427,17 @@ object WebNovelFetcher {
         if (!preferWebView) {
             when (val direct = fetchHtmlDirect(remoteUrl)) {
                 is WebHtmlFetchResult.Success -> {
-                    val content = withContext(Dispatchers.IO) {
-                        WebNovelParser.parseChapter(direct.html, direct.finalUrl, chapter.title)
-                    }
-                    if (content.bodyParagraphs.isNotEmpty()) {
-                        if (cacheFile != null) {
-                            withContext(Dispatchers.IO) { WebBookStore.saveCachedChapter(cacheFile, content) }
-                        }
-                        return ChapterFetchOutcome.Success(content, cacheFile)
+                    val outcome = completeChapterFromInitialHtml(
+                        context = context,
+                        initialHtml = direct.html,
+                        initialUrl = direct.finalUrl,
+                        chapter = chapter,
+                        bookDir = bookDir,
+                        preferWebView = false,
+                        nextChapterUrl = nextChapterUrl
+                    )
+                    if (outcome is ChapterFetchOutcome.Success || outcome is ChapterFetchOutcome.Error) {
+                        return outcome
                     }
                 }
                 is WebHtmlFetchResult.NeedsInteractiveWebView -> {
@@ -297,23 +450,20 @@ object WebNovelFetcher {
         }
 
         // 3. 使用已驗證過的 App WebView session 靜默載入（全程啟用廣告攔截）
-        val wvResult = fetchHtmlViaSessionWebView(context, remoteUrl, timeoutMs = 12_000L)
-        return when (wvResult) {
+        return when (val wvResult = fetchHtmlViaSessionWebView(context, remoteUrl, timeoutMs = 12_000L)) {
             is WebHtmlFetchResult.Success -> {
-                val content = withContext(Dispatchers.IO) {
-                    WebNovelParser.parseChapter(wvResult.html, wvResult.finalUrl, chapter.title)
-                }
-                if (content.bodyParagraphs.isNotEmpty()) {
-                    if (cacheFile != null) {
-                        withContext(Dispatchers.IO) { WebBookStore.saveCachedChapter(cacheFile, content) }
-                    }
-                    ChapterFetchOutcome.Success(content, cacheFile)
-                } else {
-                    ChapterFetchOutcome.NeedsInteractiveVerification(remoteUrl, chapter)
-                }
+                completeChapterFromInitialHtml(
+                    context = context,
+                    initialHtml = wvResult.html,
+                    initialUrl = wvResult.finalUrl,
+                    chapter = chapter,
+                    bookDir = bookDir,
+                    preferWebView = true,
+                    nextChapterUrl = nextChapterUrl
+                )
             }
             is WebHtmlFetchResult.NeedsInteractiveWebView -> {
-                ChapterFetchOutcome.NeedsInteractiveVerification(remoteUrl, chapter)
+                ChapterFetchOutcome.NeedsInteractiveVerification(wvResult.url, chapter)
             }
             is WebHtmlFetchResult.Error -> {
                 ChapterFetchOutcome.Error(wvResult.message)
@@ -333,7 +483,7 @@ object WebNovelFetcher {
         val result = withTimeoutOrNull(timeoutMs) {
             withContext(Dispatchers.Main) {
                 suspendCancellableCoroutine<WebHtmlFetchResult> { cont ->
-                    val allowedHost = WebAdBlocker.extractHost(url) ?: ""
+                    var allowedHost = WebAdBlocker.extractHost(url) ?: ""
                     val handler = Handler(Looper.getMainLooper())
                     var finished = false
                     var webView: WebView? = null
@@ -389,6 +539,15 @@ object WebNovelFetcher {
                                 request: WebResourceRequest?
                             ): Boolean {
                                 val target = request?.url?.toString() ?: return false
+                                val lower = target.lowercase()
+                                if (request?.isRedirect == true &&
+                                    (lower.startsWith("http://") || lower.startsWith("https://")) &&
+                                    !lower.substringBefore("?").endsWith(".apk") &&
+                                    !WebAdBlocker.isAdUrl(target)
+                                ) {
+                                    allowedHost = WebAdBlocker.extractHost(target) ?: allowedHost
+                                    return false
+                                }
                                 return !WebAdBlocker.isAllowedNavigation(target, allowedHost)
                             }
 

@@ -41,6 +41,7 @@ import com.novel.reader.util.ChapterFetchOutcome
 import com.novel.reader.util.FastVolumeController
 import com.novel.reader.util.ReadingProgressManager
 import com.novel.reader.util.WebBookStore
+import com.novel.reader.util.WebNovelFetcher
 import com.novel.reader.util.WebNovelParser
 import kotlinx.coroutines.*
 import java.io.File
@@ -957,8 +958,11 @@ class TtsReadingService : Service(), TextToSpeech.OnInitListener {
         currentChapterIndex = index
         val chapter = chapters[index]
 
+        val nextChapterUrl = chapters.getOrNull(index + 1)?.remoteUrl
+        val nextNextChapterUrl = chapters.getOrNull(index + 2)?.remoteUrl
+
         serviceScope.launch {
-            when (val outcome = repository.loadChapterContentOutcome(chapter, currentWebBookDir, currentPreferWebView)) {
+            when (val outcome = repository.loadChapterContentOutcome(chapter, currentWebBookDir, currentPreferWebView, nextChapterUrl)) {
                 is ChapterFetchOutcome.Success -> {
                     applyLoadedChapter(index, chapter, outcome.content, autoPlay, targetSegmentIndex)
                     // 靜態網路小說自動背景預載下一章，連播不斷線
@@ -966,7 +970,7 @@ class TtsReadingService : Service(), TextToSpeech.OnInitListener {
                     if (nextChapter != null && nextChapter.remoteUrl != null && !currentPreferWebView) {
                         val bookDir = currentWebBookDir
                         launch(Dispatchers.IO) {
-                            repository.prefetchWebChapterIfDirect(nextChapter, bookDir, preferWebView = false)
+                            repository.prefetchWebChapterIfDirect(nextChapter, bookDir, preferWebView = false, nextChapterUrl = nextNextChapterUrl)
                         }
                     }
                 }
@@ -984,27 +988,50 @@ class TtsReadingService : Service(), TextToSpeech.OnInitListener {
     }
 
     /**
-     * 當使用者於內建防廣告 WebView 完成驗證後，將取得的章節 HTML 寫入快取並接續朗讀
+     * 當使用者於內建防廣告 WebView 完成驗證後，將取得的章節 HTML（含自動續抓同章後續分頁）寫入快取並接續朗讀
      */
     fun onWebChapterHtmlVerified(chapterIndex: Int, html: String, finalUrl: String, autoPlay: Boolean = true) {
         val chapter = chapters.getOrNull(chapterIndex) ?: return
+        val nextChapterUrl = chapters.getOrNull(chapterIndex + 1)?.remoteUrl
         serviceScope.launch {
-            val content = withContext(Dispatchers.IO) {
-                val parsed = WebNovelParser.parseChapter(html, finalUrl, chapter.title)
-                if (parsed.bodyParagraphs.isNotEmpty()) {
-                    currentWebBookDir?.let { dir ->
-                        val cacheFile = WebBookStore.getCachedChapterFile(dir, chapter.chapterNumber)
-                        WebBookStore.saveCachedChapter(cacheFile, parsed)
+            val outcome = if (chapter.remoteUrl == null || WebNovelParser.urlsMatch(finalUrl, chapter.remoteUrl)) {
+                WebNovelFetcher.completeChapterFromInitialHtml(
+                    context = this@TtsReadingService,
+                    initialHtml = html,
+                    initialUrl = finalUrl,
+                    chapter = chapter,
+                    bookDir = currentWebBookDir,
+                    preferWebView = currentPreferWebView,
+                    nextChapterUrl = nextChapterUrl
+                )
+            } else {
+                repository.loadChapterContentOutcome(
+                    chapter = chapter,
+                    webBookDir = currentWebBookDir,
+                    preferWebView = currentPreferWebView,
+                    nextChapterUrl = nextChapterUrl
+                )
+            }
+
+            when (outcome) {
+                is ChapterFetchOutcome.Success -> {
+                    if (outcome.content.bodyParagraphs.isEmpty()) {
+                        notifyProgressAction("未能從頁面抽取到正文內容")
+                        return@launch
                     }
+                    currentChapterIndex = chapterIndex
+                    applyLoadedChapter(chapterIndex, chapter, outcome.content, autoPlay = autoPlay, targetSegmentIndex = 0)
                 }
-                parsed
+                is ChapterFetchOutcome.NeedsInteractiveVerification -> {
+                    if (playbackState == PlaybackState.PLAYING) {
+                        pause()
+                    }
+                    listeners.forEach { it.onWebChapterVerificationRequired(outcome.url, chapterIndex, chapter) }
+                }
+                is ChapterFetchOutcome.Error -> {
+                    notifyProgressAction("章節載入失敗：${outcome.message}")
+                }
             }
-            if (content.bodyParagraphs.isEmpty()) {
-                notifyProgressAction("未能從頁面抽取到正文內容")
-                return@launch
-            }
-            currentChapterIndex = chapterIndex
-            applyLoadedChapter(chapterIndex, chapter, content, autoPlay = autoPlay, targetSegmentIndex = 0)
         }
     }
 

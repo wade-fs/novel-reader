@@ -66,7 +66,11 @@ object WebAdBlocker {
         "acint.net",
         "clarity.ms",
         "hotjar.com",
-        "facebook.net"
+        "facebook.net",
+        "pubfuture-ssp.com",
+        "holmesmind.com",
+        "guoshipartners.com",
+        "stat.gn01.top"
     )
 
     private val AD_PATH_PATTERNS = listOf(

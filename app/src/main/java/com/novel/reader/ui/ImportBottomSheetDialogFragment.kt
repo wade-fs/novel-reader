@@ -99,18 +99,19 @@ class ImportBottomSheetDialogFragment(
                 return@setOnClickListener
             }
 
-            Toast.makeText(requireContext(), "請輸入有效的 http:// 或 https:// 網址", Toast.LENGTH_LONG).show()
+            Toast.makeText(requireContext(), "請輸入有效的小說網址（例如 example.com/book）", Toast.LENGTH_LONG).show()
         }
 
         // 直接使用內建防廣告瀏覽器開啟
         binding.btnOpenWebBrowser.setOnClickListener {
             val url = binding.etGithubUrl.text?.toString()?.trim() ?: ""
-            if (!url.startsWith("http://", true) && !url.startsWith("https://", true)) {
-                Toast.makeText(requireContext(), "請先輸入或貼上小說網站網址", Toast.LENGTH_SHORT).show()
+            val targetUrl = WebNovelParser.buildCandidateUrls(url).firstOrNull()
+            if (targetUrl == null) {
+                Toast.makeText(requireContext(), "請先輸入或貼上有效的小說網站網址", Toast.LENGTH_SHORT).show()
                 return@setOnClickListener
             }
             dismiss()
-            onOpenWebBrowser(url)
+            onOpenWebBrowser(targetUrl)
         }
 
         // 本機上傳 ZIP / TAR

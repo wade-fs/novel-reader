@@ -177,6 +177,15 @@ class WebNovelBrowserDialogFragment(
                 request: WebResourceRequest?
             ): Boolean {
                 val targetUrl = request?.url?.toString() ?: return false
+                val lower = targetUrl.lowercase()
+                if (request?.isRedirect == true &&
+                    (lower.startsWith("http://") || lower.startsWith("https://")) &&
+                    !lower.substringBefore("?").endsWith(".apk") &&
+                    !WebAdBlocker.isAdUrl(targetUrl)
+                ) {
+                    allowedHost = WebAdBlocker.extractHost(targetUrl) ?: allowedHost
+                    return false
+                }
                 if (!WebAdBlocker.isAllowedNavigation(targetUrl, allowedHost)) {
                     blockedAdsCount++
                     val countSnapshot = blockedAdsCount

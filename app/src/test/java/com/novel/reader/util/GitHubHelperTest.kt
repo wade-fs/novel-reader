@@ -45,4 +45,15 @@ class GitHubHelperTest {
         assertEquals("yuan/chapters/volume1/chap001.md", info.path)
         assertTrue(info.isSingleFile)
     }
+
+    @Test
+    fun testParseTreeUrlWithoutScheme() {
+        val info = GitHubHelper.parseUrl("github.com/wade-fs/novel2movie/tree/main/yuan")
+        assertNotNull(info)
+        assertEquals("wade-fs", info!!.owner)
+        assertEquals("novel2movie", info.repo)
+        assertEquals("main", info.branch)
+        assertEquals("yuan", info.path)
+        assertFalse(info.isSingleFile)
+    }
 }

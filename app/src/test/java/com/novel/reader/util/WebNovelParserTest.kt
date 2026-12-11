@@ -11,8 +11,41 @@ class WebNovelParserTest {
         assertTrue(WebNovelParser.isWebNovelUrl("https://www.piaotia.com/html/3/3759/"))
         assertTrue(WebNovelParser.isWebNovelUrl("https://czbooks.net/n/ucpije"))
         assertTrue(WebNovelParser.isWebNovelUrl("https://uukanshu.cc/book/27525/"))
+        assertTrue(WebNovelParser.isWebNovelUrl("look.thisiscm.com/0511657136"))
+        assertTrue(WebNovelParser.isWebNovelUrl("192.168.1.10:8080/book"))
         assertFalse(WebNovelParser.isWebNovelUrl("https://github.com/wade-fs/novel/tree/main/yuan"))
+        assertFalse(WebNovelParser.isWebNovelUrl("github.com/wade-fs/novel/tree/main/yuan"))
         assertFalse(WebNovelParser.isWebNovelUrl("not a url"))
+        assertFalse(WebNovelParser.isWebNovelUrl("hello"))
+        assertFalse(WebNovelParser.isWebNovelUrl("ftp://example.com/book"))
+        assertFalse(WebNovelParser.isWebNovelUrl("javascript:alert(1)"))
+    }
+
+    @Test
+    fun testBuildCandidateUrlsSchemeOrder() {
+        assertEquals(
+            listOf("https://look.thisiscm.com/0511657136", "http://look.thisiscm.com/0511657136"),
+            WebNovelParser.buildCandidateUrls("look.thisiscm.com/0511657136")
+        )
+        assertEquals(
+            listOf("https://czbooks.net/n/ucpije", "http://czbooks.net/n/ucpije"),
+            WebNovelParser.buildCandidateUrls("//czbooks.net/n/ucpije")
+        )
+        assertEquals(
+            listOf("https://192.168.1.10:8080/book", "http://192.168.1.10:8080/book"),
+            WebNovelParser.buildCandidateUrls("192.168.1.10:8080/book")
+        )
+        assertEquals(
+            listOf("http://example.com/book"),
+            WebNovelParser.buildCandidateUrls("http://example.com/book")
+        )
+        assertEquals(
+            listOf("https://example.com/book"),
+            WebNovelParser.buildCandidateUrls("https://example.com/book")
+        )
+        assertTrue(WebNovelParser.buildCandidateUrls("not a url").isEmpty())
+        assertTrue(WebNovelParser.buildCandidateUrls("ftp://example.com/book").isEmpty())
+        assertTrue(WebNovelParser.buildCandidateUrls("javascript:alert(1)").isEmpty())
     }
 
     @Test

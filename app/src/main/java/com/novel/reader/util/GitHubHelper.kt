@@ -98,7 +98,18 @@ object GitHubHelper {
      * 解析使用者輸入的 GitHub 網址
      */
     fun parseUrl(url: String): GitHubUrlInfo? {
-        val trimmed = url.trim()
+        var trimmed = url.trim()
+        if (trimmed.startsWith("//")) {
+            trimmed = "https:$trimmed"
+        } else {
+            val lower = trimmed.lowercase()
+            when {
+                lower.startsWith("www.github.com/") -> trimmed = "https://" + trimmed.substring(4)
+                lower.startsWith("github.com/") || lower.startsWith("raw.githubusercontent.com/") -> {
+                    trimmed = "https://$trimmed"
+                }
+            }
+        }
 
         // 1. 單一檔案 blob
         BLOB_REGEX.find(trimmed)?.let { match ->

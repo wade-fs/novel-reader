@@ -325,14 +325,16 @@ class NovelRepository(private val context: Context) {
     suspend fun loadChapterContentOutcome(
         chapter: Chapter,
         webBookDir: File? = null,
-        preferWebView: Boolean = false
+        preferWebView: Boolean = false,
+        nextChapterUrl: String? = null
     ): ChapterFetchOutcome {
         if (chapter.remoteUrl != null) {
             return WebNovelFetcher.fetchChapterWithCache(
                 context = context,
                 chapter = chapter,
                 bookDir = webBookDir,
-                preferWebView = preferWebView
+                preferWebView = preferWebView,
+                nextChapterUrl = nextChapterUrl
             )
         }
 
@@ -346,7 +348,8 @@ class NovelRepository(private val context: Context) {
     suspend fun prefetchWebChapterIfDirect(
         chapter: Chapter,
         webBookDir: File?,
-        preferWebView: Boolean
+        preferWebView: Boolean,
+        nextChapterUrl: String? = null
     ) {
         if (chapter.remoteUrl == null || preferWebView || webBookDir == null) return
         val cacheFile = WebBookStore.getCachedChapterFile(webBookDir, chapter.chapterNumber)
@@ -356,7 +359,8 @@ class NovelRepository(private val context: Context) {
                 context = context,
                 chapter = chapter,
                 bookDir = webBookDir,
-                preferWebView = false
+                preferWebView = false,
+                nextChapterUrl = nextChapterUrl
             )
         } catch (_: Exception) {
         }

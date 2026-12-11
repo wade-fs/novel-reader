@@ -12,6 +12,10 @@ class WebAdBlockerTest {
         assertTrue(WebAdBlocker.isAdUrl("https://www.piaotia.com/scripts/read/style12.js"))
         assertTrue(WebAdBlocker.isAdUrl("https://www.piaotia.com/scripts/readindex/tongji.js"))
         assertTrue(WebAdBlocker.isAdUrl("https://cdn.popads.net/pop.js"))
+        assertTrue(WebAdBlocker.isAdUrl("https://cdn.pubfuture-ssp.com/v2/unit/pt.js"))
+        assertTrue(WebAdBlocker.isAdUrl("https://cdn.holmesmind.com/js/init.js"))
+        assertTrue(WebAdBlocker.isAdUrl("https://ad-specs.guoshipartners.com/static/js/ad-serv.min.js"))
+        assertTrue(WebAdBlocker.isAdUrl("https://stat.gn01.top/js/script.js"))
     }
 
     @Test

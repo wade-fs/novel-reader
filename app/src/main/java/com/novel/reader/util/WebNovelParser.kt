@@ -36,6 +36,7 @@ object WebNovelParser {
 
     private val CHARSET_HEADER_REGEX = Regex("""charset\s*=\s*["']?([a-zA-Z0-9_\-]+)""", RegexOption.IGNORE_CASE)
     private val META_CHARSET_REGEX = Regex("""<meta[^>]+charset\s*=\s*["']?([a-zA-Z0-9_\-]+)""", RegexOption.IGNORE_CASE)
+    private val NON_HTTP_SCHEME_REGEX = Regex("""^[a-zA-Z][a-zA-Z0-9+.-]*:(?://|[^0-9])""")
 
     private val NAV_LINK_BLACKLIST = setOf(
         "首頁", "首页", "返回首頁", "返回首页", "書架", "书架", "我的書架", "我的书架",
@@ -56,8 +57,18 @@ object WebNovelParser {
         Regex("""^.*(?:本章未完|請點擊下一頁繼續閱讀|请点击下一页继续阅读|請點選下一頁).*$"""),
         Regex("""^.*(?:喜歡.*請大家收藏|喜欢.*请大家收藏|更新速度全網最快|更新速度全网最快).*$"""),
         Regex("""^.*(?:最新章節地址|最新章节地址|全文閱讀地址|全文阅读地址).*$"""),
+        Regex("""^.*(?:溫馨提示|温馨提示).*(?:加入書架|加入书架|收藏|找不到).*$"""),
         Regex("""^[\s;；,，·•\-_=*~]+$""")
     )
+
+    private val PAGE_FRACTION_REGEX = Regex("""[\(（\[【]\s*(\d+)\s*/\s*(\d+)\s*[\)）\]】]""")
+    private val TRAILING_PAGE_FRACTION_REGEX = Regex("""\s*[\(（\[【]\s*\d+\s*/\s*\d+\s*[\)）\]】]\s*$""")
+    private val INLINE_NEXT_URL_REGEX = Regex("""(?:var\s+nextUrl|next_page)\s*=\s*['"]([^'"]+)['"]""", RegexOption.IGNORE_CASE)
+    private val CHAPTER_EXT_REGEX = Regex("""\.(?:html?|shtml|php)$""", RegexOption.IGNORE_CASE)
+    private val SUBPAGE_SUFFIX_REGEX = Regex("""^(.*)[_\-/](\d+)$""")
+    private val EXPLICIT_NEXT_PAGE_TEXTS = setOf("下一頁", "下一页", "下頁", "下页", "繼續閱讀", "继续阅读")
+    private val CHAPTER_NEXT_TEXTS = setOf("下一章", "下章")
+    private val NON_NEXT_NAV_TEXTS = setOf("上一章", "上章", "上一頁", "上一页", "上頁", "上页", "目錄", "目录", "返回目錄", "返回目录", "首頁", "首页", "書頁", "书页")
 
     private val TITLE_SUFFIX_PATTERNS = listOf(
         Regex("""最新章節.*$"""),
@@ -74,13 +85,43 @@ object WebNovelParser {
     )
 
     /**
-     * 判斷是否為支援的網頁小說網址（一般 http/https 網址且非 GitHub 專案/檔案連結）
+     * 依輸入網址產生候選的 http/https 網址清單：
+     * - 已指定 http:// 或 https:// 時保留原協定（不擅自切換）
+     * - 未指定協定時（例如 look.thisiscm.com/0511657136）依序回傳 https:// 與 http://
+     */
+    fun buildCandidateUrls(rawUrl: String): List<String> {
+        val trimmed = rawUrl.trim()
+        if (trimmed.isEmpty() || trimmed.any { it.isWhitespace() }) return emptyList()
+
+        val lower = trimmed.lowercase()
+        if (lower.startsWith("http://") || lower.startsWith("https://")) {
+            val host = WebAdBlocker.extractHost(trimmed) ?: return emptyList()
+            if (!isValidHostOrIp(host)) return emptyList()
+            return listOf(trimmed)
+        }
+
+        val body = if (trimmed.startsWith("//")) trimmed.removePrefix("//") else trimmed
+        if (body.isEmpty() || NON_HTTP_SCHEME_REGEX.containsMatchIn(body)) return emptyList()
+
+        val host = WebAdBlocker.extractHost("https://$body") ?: return emptyList()
+        if (!isValidHostOrIp(host)) return emptyList()
+        return listOf("https://$body", "http://$body")
+    }
+
+    private fun isValidHostOrIp(host: String): Boolean {
+        val h = host.trim().lowercase()
+        if (h.isEmpty()) return false
+        if (h == "localhost") return true
+        if (h.startsWith(".") || h.endsWith(".") || h.contains("..")) return false
+        return h.contains('.')
+    }
+
+    /**
+     * 判斷是否為支援的網頁小說網址（支援省略 https:// 或 http:// 的一般網址，且非 GitHub 專案/檔案連結）
      */
     fun isWebNovelUrl(url: String): Boolean {
-        val trimmed = url.trim()
-        val lower = trimmed.lowercase()
-        if (!lower.startsWith("http://") && !lower.startsWith("https://")) return false
-        if (GitHubHelper.parseUrl(trimmed) != null) return false
+        if (buildCandidateUrls(url).isEmpty()) return false
+        if (GitHubHelper.parseUrl(url) != null) return false
         return true
     }
 
@@ -578,21 +619,28 @@ object WebNovelParser {
             "div#chaptercontent", "div.chapter-content", "div#booktxt", "div.txtnav",
             "div#txt", "div.txt", "div.showtxt", "div.yd_text2", "article"
         )
+        var bestPreferredParas: List<String> = emptyList()
+        var bestPreferredLen = 0
         for (sel in preferredSelectors) {
             val el = doc.selectFirst(sel)
             if (el != null) {
                 val copy = el.clone()
-                copy.select("script, style, noscript, iframe, nav, header, footer, form, .ad, .ads, ins").remove()
+                copy.select("script, style, noscript, iframe, nav, header, footer, form, h1, .ad, .ads, .adBlock, .gadBlock, ins").remove()
                 val paras = extractParagraphsFromElement(copy)
-                if (paras.sumOf { it.length } >= 80) {
+                val effectiveLen = paras.map { cleanParagraphText(it) }.filter { !isAdParagraph(it) }.sumOf { it.length }
+                if (effectiveLen >= 80) {
                     return paras
+                }
+                if (effectiveLen > bestPreferredLen) {
+                    bestPreferredLen = effectiveLen
+                    bestPreferredParas = paras
                 }
             }
         }
 
         // 啟發式：從整個文件找出文字密度最高的 div / article
         val bodyCopy = doc.body().clone()
-        bodyCopy.select("script, style, noscript, iframe, nav, header, footer, form, aside, .toplink, .bottomlink, .ad, .ads").remove()
+        bodyCopy.select("script, style, noscript, iframe, nav, header, footer, form, aside, .toplink, .bottomlink, .ad, .ads, .adBlock, .gadBlock").remove()
 
         var bestEl: Element? = null
         var bestScore = 0
@@ -605,7 +653,9 @@ object WebNovelParser {
                 bestEl = div
             }
         }
-        return bestEl?.let { extractParagraphsFromElement(it) } ?: extractParagraphsFromElement(bodyCopy)
+        val heuristicParas = bestEl?.let { extractParagraphsFromElement(it) } ?: extractParagraphsFromElement(bodyCopy)
+        val heuristicEffectiveLen = heuristicParas.map { cleanParagraphText(it) }.filter { !isAdParagraph(it) }.sumOf { it.length }
+        return if (bestPreferredLen > heuristicEffectiveLen) bestPreferredParas else heuristicParas
     }
 
     /**
@@ -665,6 +715,282 @@ object WebNovelParser {
     private fun isAdParagraph(text: String): Boolean {
         if (text.isBlank()) return true
         return AD_TEXT_PATTERNS.any { it.containsMatchIn(text) }
+    }
+
+    fun parsePageFraction(title: String): Pair<Int, Int>? {
+        val m = PAGE_FRACTION_REGEX.find(title) ?: return null
+        val cur = m.groupValues[1].toIntOrNull() ?: return null
+        val total = m.groupValues[2].toIntOrNull() ?: return null
+        if (cur < 1 || total < 1 || cur > total || total > 20) return null
+        return cur to total
+    }
+
+    fun hasIncompletePageIndicator(title: String): Boolean {
+        val (cur, total) = parsePageFraction(title) ?: return false
+        return cur < total
+    }
+
+    fun stripPageFractionSuffix(title: String): String {
+        return TRAILING_PAGE_FRACTION_REGEX.replace(title, "").trim()
+    }
+
+    fun normalizeUrlForCompare(url: String): String {
+        val trimmed = url.trim()
+        if (trimmed.isEmpty()) return ""
+        return try {
+            val uri = URI(trimmed.substringBefore('#'))
+            val scheme = uri.scheme?.lowercase() ?: ""
+            val host = uri.host?.lowercase() ?: ""
+            val rawPath = uri.rawPath ?: "/"
+            val path = if (rawPath.length > 1) rawPath.trimEnd('/') else rawPath
+            val query = uri.rawQuery?.let { "?$it" } ?: ""
+            if (scheme.isNotEmpty() && host.isNotEmpty()) {
+                val port = if (uri.port != -1 &&
+                    !((scheme == "http" && uri.port == 80) || (scheme == "https" && uri.port == 443))
+                ) ":${uri.port}" else ""
+                "$scheme://$host$port$path$query"
+            } else {
+                "$path$query"
+            }
+        } catch (_: Exception) {
+            trimmed.substringBefore('#').trimEnd('/')
+        }
+    }
+
+    fun urlsMatch(urlA: String?, urlB: String?): Boolean {
+        if (urlA.isNullOrBlank() || urlB.isNullOrBlank()) return false
+        val normA = normalizeUrlForCompare(urlA)
+        val normB = normalizeUrlForCompare(urlB)
+        if (normA == normB) return true
+        return try {
+            val uriA = URI(normA)
+            val uriB = URI(normB)
+            val schemeA = uriA.scheme?.lowercase()
+            val schemeB = uriB.scheme?.lowercase()
+            if ((schemeA != "http" && schemeA != "https") || (schemeB != "http" && schemeB != "https")) {
+                return false
+            }
+            val pathA = (uriA.rawPath ?: "").trimEnd('/')
+            val pathB = (uriB.rawPath ?: "").trimEnd('/')
+            if (pathA.isEmpty() || pathA != pathB) return false
+            val segments = pathA.split('/').count { it.isNotEmpty() }
+            segments >= 2 && (uriA.rawQuery ?: "") == (uriB.rawQuery ?: "")
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private data class CandidateNextLink(
+        val url: String,
+        val isExplicitNextPageText: Boolean
+    )
+
+    private fun normalizeNavText(raw: String): String {
+        return raw.replace(Regex("""[\s▶◀►◄>»]+"""), "")
+    }
+
+    private fun extractPathAndQuery(url: String): Pair<String, String> {
+        return try {
+            val uri = URI(normalizeUrlForCompare(url))
+            val path = uri.rawPath ?: "/"
+            val query = uri.rawQuery ?: ""
+            path to query
+        } catch (_: Exception) {
+            url.substringBefore('?').substringBefore('#') to url.substringAfter('?', "")
+        }
+    }
+
+    private fun extractQueryPageNumber(query: String): Int? {
+        if (query.isBlank()) return null
+        for (pair in query.split('&')) {
+            val idx = pair.indexOf('=')
+            if (idx <= 0) continue
+            val key = pair.substring(0, idx).lowercase()
+            if (key == "page" || key == "p") {
+                return pair.substring(idx + 1).toIntOrNull()
+            }
+        }
+        return null
+    }
+
+    private fun isLikelySameChapterSubpageUrl(
+        candidateUrl: String,
+        currentUrl: String,
+        firstPageUrl: String
+    ): Boolean {
+        val (firstPath, firstQuery) = extractPathAndQuery(firstPageUrl)
+        val (curPath, curQuery) = extractPathAndQuery(currentUrl)
+        val (candPath, candQuery) = extractPathAndQuery(candidateUrl)
+
+        // 1. Query 分頁：同路徑且 query 帶 page=k 或 p=k
+        if (candPath == firstPath) {
+            val candPage = extractQueryPageNumber(candQuery)
+            if (candPage != null && candPage >= 2) {
+                val curPage = if (urlsMatch(currentUrl, firstPageUrl)) 1 else (extractQueryPageNumber(curQuery) ?: 1)
+                return candPage > curPage
+            }
+        }
+
+        // 2. 路徑後綴分頁：baseStem + (_|-|/) + k
+        val firstStem = CHAPTER_EXT_REGEX.replace(firstPath, "")
+        val candStem = CHAPTER_EXT_REGEX.replace(candPath, "")
+        val curStem = CHAPTER_EXT_REGEX.replace(curPath, "")
+
+        val candSuffixMatch = SUBPAGE_SUFFIX_REGEX.matchEntire(candStem) ?: return false
+        val candPrefix = candSuffixMatch.groupValues[1]
+        val candPageNum = candSuffixMatch.groupValues[2].toIntOrNull() ?: return false
+        if (candPrefix != firstStem || candPageNum < 2) return false
+
+        val curPageNum = if (curStem == firstStem && curQuery == firstQuery) {
+            1
+        } else {
+            val curMatch = SUBPAGE_SUFFIX_REGEX.matchEntire(curStem)
+            if (curMatch != null && curMatch.groupValues[1] == firstStem) {
+                curMatch.groupValues[2].toIntOrNull() ?: return false
+            } else {
+                return false
+            }
+        }
+        return candPageNum > curPageNum
+    }
+
+    private fun looksLikeIndexOrShallowerUrl(candidateUrl: String, firstPageUrl: String): Boolean {
+        val (candPath, _) = extractPathAndQuery(candidateUrl)
+        val (firstPath, _) = extractPathAndQuery(firstPageUrl)
+        val lowerCand = candPath.lowercase().trimEnd('/')
+        if (lowerCand.endsWith("/dir") || lowerCand.endsWith("/index.html") || lowerCand.endsWith("/index.htm")) {
+            return true
+        }
+        val candSegments = candPath.split('/').count { it.isNotEmpty() }
+        val firstSegments = firstPath.split('/').count { it.isNotEmpty() }
+        return candSegments < firstSegments
+    }
+
+    fun findNextSameChapterPageUrl(
+        html: String,
+        currentUrl: String,
+        firstPageUrl: String,
+        nextChapterUrl: String? = null
+    ): String? {
+        val doc = Jsoup.parse(html, currentUrl)
+        val host = WebAdBlocker.extractHost(currentUrl) ?: ""
+        val chapterTitle = extractChapterTitle(doc, host, "")
+        val pageFraction = parsePageFraction(chapterTitle) ?: parsePageFraction(doc.title())
+        if (pageFraction != null && pageFraction.first >= pageFraction.second) {
+            return null
+        }
+
+        val currentHost = WebAdBlocker.extractHost(currentUrl) ?: ""
+        val explicitPageCandidates = mutableListOf<CandidateNextLink>()
+        val chapterNavCandidates = mutableListOf<CandidateNextLink>()
+        val seenUrls = HashSet<String>()
+
+        fun addCandidate(rawUrl: String, isExplicit: Boolean, targetList: MutableList<CandidateNextLink>) {
+            val trimmed = rawUrl.trim()
+            if (!trimmed.startsWith("http://") && !trimmed.startsWith("https://")) return
+            val linkHost = WebAdBlocker.extractHost(trimmed) ?: return
+            if (currentHost.isNotBlank() && linkHost != currentHost && !linkHost.endsWith(".$currentHost")) return
+            if (WebAdBlocker.isAdUrl(trimmed)) return
+            val norm = normalizeUrlForCompare(trimmed)
+            if (seenUrls.add(norm)) {
+                targetList.add(CandidateNextLink(trimmed, isExplicit))
+            }
+        }
+
+        for (a in doc.select("a[href]")) {
+            val rawHref = a.attr("href").trim()
+            if (rawHref.isEmpty() || rawHref.startsWith("#") || rawHref.startsWith("javascript:", true)) continue
+            val normText = normalizeNavText(a.text())
+            if (normText in NON_NEXT_NAV_TEXTS) continue
+            val absUrl = a.absUrl("href").trim()
+            if (normText in EXPLICIT_NEXT_PAGE_TEXTS) {
+                addCandidate(absUrl, isExplicit = true, explicitPageCandidates)
+            } else if (normText in CHAPTER_NEXT_TEXTS) {
+                addCandidate(absUrl, isExplicit = false, chapterNavCandidates)
+            }
+        }
+
+        for (a in doc.select(".foot-nav a[href], .chapter-act a[href], a[rel=next], a.next, a#next, a#next_url, a.chapter-next")) {
+            val rawHref = a.attr("href").trim()
+            if (rawHref.isEmpty() || rawHref.startsWith("#") || rawHref.startsWith("javascript:", true)) continue
+            val normText = normalizeNavText(a.text())
+            if (normText in NON_NEXT_NAV_TEXTS) continue
+            val absUrl = a.absUrl("href").trim()
+            val isExplicit = normText in EXPLICIT_NEXT_PAGE_TEXTS
+            addCandidate(absUrl, isExplicit, if (isExplicit) explicitPageCandidates else chapterNavCandidates)
+        }
+
+        val scriptCandidates = mutableListOf<CandidateNextLink>()
+        if (explicitPageCandidates.isEmpty() && chapterNavCandidates.isEmpty()) {
+            val baseUri = try { URI(currentUrl) } catch (_: Exception) { null }
+            if (baseUri != null) {
+                for (script in doc.select("script")) {
+                    val data = script.data()
+                    for (m in INLINE_NEXT_URL_REGEX.findAll(data)) {
+                        val raw = m.groupValues[1].trim()
+                        if (raw.isEmpty()) continue
+                        val resolved = try { baseUri.resolve(raw).toString() } catch (_: Exception) { "" }
+                        if (resolved.isNotEmpty()) {
+                            addCandidate(resolved, isExplicit = false, scriptCandidates)
+                        }
+                    }
+                }
+            }
+        }
+
+        val hasIncompleteFraction = pageFraction != null && pageFraction.first < pageFraction.second
+        val allCandidates = explicitPageCandidates + chapterNavCandidates + scriptCandidates
+        for (cand in allCandidates) {
+            if (urlsMatch(cand.url, currentUrl) || urlsMatch(cand.url, firstPageUrl)) continue
+            if (urlsMatch(cand.url, nextChapterUrl)) continue
+            if (looksLikeIndexOrShallowerUrl(cand.url, firstPageUrl)) continue
+
+            val isSubpageUrl = isLikelySameChapterSubpageUrl(cand.url, currentUrl, firstPageUrl)
+            if (isSubpageUrl || cand.isExplicitNextPageText || hasIncompleteFraction) {
+                return cand.url
+            }
+        }
+        return null
+    }
+
+    fun mergeChapterPages(pages: List<ChapterContent>, fallbackTitle: String = ""): ChapterContent {
+        if (pages.isEmpty()) {
+            return ChapterContent(
+                title = stripPageFractionSuffix(fallbackTitle).ifBlank { "章節" },
+                bodyParagraphs = emptyList(),
+                workRecords = emptyList(),
+                rawMarkdown = ""
+            )
+        }
+        if (pages.size == 1) {
+            return pages[0]
+        }
+        val cleanTitle = stripPageFractionSuffix(pages[0].title)
+            .ifBlank { stripPageFractionSuffix(fallbackTitle) }
+            .ifBlank { "章節" }
+        val normalizedTitleKey = cleanTitle.replace(Regex("""\s+"""), "")
+        val mergedParagraphs = mutableListOf<String>()
+        pages.forEachIndexed { idx, page ->
+            val paras = if (idx == 0) {
+                page.bodyParagraphs
+            } else {
+                val firstPara = page.bodyParagraphs.firstOrNull()
+                if (firstPara != null &&
+                    stripPageFractionSuffix(firstPara).replace(Regex("""\s+"""), "") == normalizedTitleKey
+                ) {
+                    page.bodyParagraphs.drop(1)
+                } else {
+                    page.bodyParagraphs
+                }
+            }
+            mergedParagraphs.addAll(paras)
+        }
+        return ChapterContent(
+            title = cleanTitle,
+            bodyParagraphs = mergedParagraphs,
+            workRecords = emptyList(),
+            rawMarkdown = ""
+        )
     }
 
     /**
