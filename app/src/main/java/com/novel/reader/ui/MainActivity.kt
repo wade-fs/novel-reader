@@ -29,6 +29,7 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.LinearLayoutManager
+import androidx.recyclerview.widget.LinearSmoothScroller
 import androidx.recyclerview.widget.RecyclerView
 import com.novel.reader.R
 import com.novel.reader.databinding.ActivityMainBinding
@@ -970,11 +971,36 @@ class MainActivity : AppCompatActivity(),
                 val itemIdx = contentAdapter.getItemIndexByUiPosition(targetSegment.uiPosition)
                 if (itemIdx != -1) {
                     binding.rvContent.scrollToPosition(itemIdx)
+                    binding.rvContent.post { scrollItemToCenter(itemIdx, smooth = false) }
                 }
             } else {
                 binding.rvContent.scrollToPosition(0)
             }
             updateSettingsBadges()
+        }
+    }
+
+    /** 將指定項目捲動至 RecyclerView 可視區域的垂直中央。 */
+    private fun scrollItemToCenter(itemIdx: Int, smooth: Boolean) {
+        val rv = binding.rvContent
+        val lm = rv.layoutManager as? LinearLayoutManager ?: return
+        if (smooth) {
+            val scroller = object : LinearSmoothScroller(rv.context) {
+                override fun calculateDtToFit(
+                    viewStart: Int, viewEnd: Int, boxStart: Int, boxEnd: Int, snapPreference: Int
+                ): Int = (boxStart + (boxEnd - boxStart) / 2) - (viewStart + (viewEnd - viewStart) / 2)
+            }
+            scroller.targetPosition = itemIdx
+            lm.startSmoothScroll(scroller)
+        } else {
+            val view = lm.findViewByPosition(itemIdx)
+            if (view != null) {
+                val boxCenter = rv.paddingTop + (rv.height - rv.paddingTop - rv.paddingBottom) / 2
+                val viewCenter = (view.top + view.bottom) / 2
+                rv.scrollBy(0, viewCenter - boxCenter)
+            } else {
+                lm.scrollToPositionWithOffset(itemIdx, rv.height / 3)
+            }
         }
     }
 
@@ -992,12 +1018,7 @@ class MainActivity : AppCompatActivity(),
 
                 val itemIdx = contentAdapter.getItemIndexByUiPosition(segment.uiPosition)
                 if (itemIdx != -1) {
-                    val lm = binding.rvContent.layoutManager as? LinearLayoutManager
-                    val firstVisible = lm?.findFirstVisibleItemPosition() ?: 0
-                    val lastVisible = lm?.findLastVisibleItemPosition() ?: 0
-                    if (itemIdx !in (firstVisible + 1)..(lastVisible - 1)) {
-                        binding.rvContent.smoothScrollToPosition(itemIdx)
-                    }
+                    scrollItemToCenter(itemIdx, smooth = true)
                 }
             } else {
                 contentAdapter.setActiveUiPosition(-1)
