@@ -7,6 +7,16 @@ object NovelChapterParser {
     private val TITLE_REGEX = Regex("""^#\s+(.+)$""")
     private val HORIZONTAL_RULE_REGEX = Regex("""^[-*_]{3,}\s*$""")
 
+    const val ELLIPSIS_PAUSE_MS = 1000L
+
+    // 匹配常見省略號寫法：… / …… / ⋯ / ⋮ / ︙ / ‥ / .. / ... / . . . / ．． / ··· / 。。。
+    // 不影響單個小數點（如 3.14）與外文人名單個中點（如 亞歷山大·大帝）
+    private val ELLIPSIS_REGEX = Regex(
+        """(?:[\u2025\u2026\u22EF\u22EE\uFE19]+|\.{2,}|(?:\.\s+){2,}\.|．{2,}|[·‧・•◦]{2,}|。{2,})"""
+    )
+    private val SPEAKABLE_CHAR_REGEX = Regex("""[\p{L}\p{N}]""")
+    private val LEADING_PAUSE_PUNCT_REGEX = Regex("""^[\s,，、;；。]+""")
+
     // 匹配真正的章後工作紀錄大標題或分類標題（絕不將純分隔線 --- 誤判為工作紀錄）
     private val WORK_RECORD_HEADING_REGEX = Regex(
         """^#{1,6}\s*.*(工作紀錄|工作记录|章後紀錄|章后记录|考據與工作|考据与工作|寫作紀錄|写作记录|創作紀錄|创作记录).*$"""
@@ -125,15 +135,17 @@ object NovelChapterParser {
         // 1. 章名
         if (filterConfig.readChapterTitle && chapterContent.title.isNotBlank()) {
             val cleanTitle = cleanMarkdownSymbols(chapterContent.title)
+            val speechParts = buildSpeechParts(cleanTitle)
             val speechTitle = cleanSpeechText(cleanTitle)
-            if (speechTitle.isNotBlank()) {
+            if (speechParts.isNotEmpty()) {
                 segments.add(
                     TtsSegment(
                         id = "title",
                         type = SegmentType.CHAPTER_TITLE,
                         displayText = chapterContent.title,
                         speechText = speechTitle,
-                        uiPosition = uiPos
+                        uiPosition = uiPos,
+                        speechParts = speechParts
                     )
                 )
             }
@@ -144,15 +156,17 @@ object NovelChapterParser {
         chapterContent.bodyParagraphs.forEachIndexed { index, paragraph ->
             if (paragraph.isNotBlank()) {
                 val cleanPara = cleanMarkdownSymbols(paragraph)
+                val speechParts = buildSpeechParts(cleanPara)
                 val speechPara = cleanSpeechText(cleanPara)
-                if (speechPara.isNotBlank()) {
+                if (speechParts.isNotEmpty()) {
                     segments.add(
                         TtsSegment(
                             id = "body_$index",
                             type = SegmentType.BODY_PARAGRAPH,
                             displayText = paragraph,
                             speechText = speechPara,
-                            uiPosition = uiPos
+                            uiPosition = uiPos,
+                            speechParts = speechParts
                         )
                     )
                 }
@@ -176,11 +190,7 @@ object NovelChapterParser {
             .trim()
     }
 
-    /**
-     * 清理用語音發音的字元：
-     * 移除特殊括號符號以使發音流暢，移除圖片標籤，保留正常停頓逗點句號
-     */
-    fun cleanSpeechText(text: String): String {
+    private fun preprocessSpeechBase(text: String): String {
         return text
             .replace(Regex("""!\[.*?\]\(.*?\)"""), "")
             .replace(Regex("""\[(.*?)\]\(.*?\)"""), "$1")
@@ -188,9 +198,61 @@ object NovelChapterParser {
             .replace("】", "：")
             .replace("──", "，")
             .replace("——", "，")
-            .replace("……", "。")
-            .replace("…", "。")
             .replace(Regex("""[#*`~>]"""), "")
+            .trim()
+    }
+
+    /**
+     * 將段落拆解為「朗讀文字」與「停頓」序列，避免省略號被系統 TTS 唸成「點點點」。
+     */
+    fun buildSpeechParts(text: String, ellipsisPauseMs: Long = ELLIPSIS_PAUSE_MS): List<TtsSpeechPart> {
+        val base = preprocessSpeechBase(text)
+        if (base.isEmpty()) return emptyList()
+
+        val parts = mutableListOf<TtsSpeechPart>()
+
+        fun addSpeak(rawChunk: String, afterEllipsis: Boolean) {
+            val chunk = if (afterEllipsis) {
+                rawChunk.replace(LEADING_PAUSE_PUNCT_REGEX, "").trim()
+            } else {
+                rawChunk.trim()
+            }
+            if (chunk.isNotEmpty() && SPEAKABLE_CHAR_REGEX.containsMatchIn(chunk)) {
+                parts.add(TtsSpeechPart.Speak(chunk))
+            }
+        }
+
+        fun addPause() {
+            if (parts.lastOrNull() !is TtsSpeechPart.Pause) {
+                parts.add(TtsSpeechPart.Pause(ellipsisPauseMs))
+            }
+        }
+
+        var cursor = 0
+        var afterEllipsis = false
+        for (match in ELLIPSIS_REGEX.findAll(base)) {
+            if (match.range.first > cursor) {
+                addSpeak(base.substring(cursor, match.range.first), afterEllipsis)
+            }
+            addPause()
+            cursor = match.range.last + 1
+            afterEllipsis = true
+        }
+        if (cursor < base.length) {
+            addSpeak(base.substring(cursor), afterEllipsis)
+        }
+
+        return parts
+    }
+
+    /**
+     * 清理用語音發音的字元：
+     * 移除特殊括號符號以使發音流暢，移除圖片標籤與省略號，保留正常停頓逗點句號
+     */
+    fun cleanSpeechText(text: String): String {
+        return preprocessSpeechBase(text)
+            .replace(ELLIPSIS_REGEX, " ")
+            .replace(Regex("""\s+"""), " ")
             .trim()
     }
 }

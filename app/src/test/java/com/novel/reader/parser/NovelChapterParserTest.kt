@@ -1,6 +1,7 @@
 package com.novel.reader.parser
 
 import com.novel.reader.model.ReadingFilterConfig
+import com.novel.reader.model.TtsSpeechPart
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -156,5 +157,114 @@ $header
         val speech = segments.joinToString(" ") { it.speechText }
         assertFalse(speech.contains(".jpeg"))
         assertTrue(speech.contains("萬界樓第二層"))
+    }
+
+    @Test
+    fun testEllipsisVariantsBecomeOneSecondPause() {
+        val variants = listOf("…", "……", "⋯", "⋯⋯", "...", "......", ". . .", "．．．", "···", "。。。")
+        for (ellipsis in variants) {
+            val raw = "他望向遠方${ellipsis}沒有說話。"
+            val parts = NovelChapterParser.buildSpeechParts(raw)
+            assertEquals(
+                "Variant failed: $ellipsis",
+                listOf(
+                    TtsSpeechPart.Speak("他望向遠方"),
+                    TtsSpeechPart.Pause(NovelChapterParser.ELLIPSIS_PAUSE_MS),
+                    TtsSpeechPart.Speak("沒有說話。")
+                ),
+                parts
+            )
+
+            val cleaned = NovelChapterParser.cleanSpeechText(raw)
+            assertFalse("cleanSpeechText should strip ellipsis: $ellipsis -> $cleaned", cleaned.contains(ellipsis))
+        }
+    }
+
+    @Test
+    fun testPureEllipsisParagraphProducesPauseSegmentAndKeepsDisplayText() {
+        val md = """
+            # 第一章　靜默
+
+            ……
+
+            「………」
+
+            ...
+
+            他終於開口。
+        """.trimIndent()
+
+        val parsed = NovelChapterParser.parse(md)
+        val segments = NovelChapterParser.buildTtsSegments(parsed, ReadingFilterConfig().apply { setBodyOnlyMode() })
+
+        assertEquals(4, segments.size)
+        assertEquals("……", segments[0].displayText)
+        assertEquals(listOf(TtsSpeechPart.Pause(1000L)), segments[0].speechParts)
+        assertEquals("「………」", segments[1].displayText)
+        assertEquals(listOf(TtsSpeechPart.Pause(1000L)), segments[1].speechParts)
+        assertEquals("...", segments[2].displayText)
+        assertEquals(listOf(TtsSpeechPart.Pause(1000L)), segments[2].speechParts)
+        assertEquals(listOf(TtsSpeechPart.Speak("他終於開口。")), segments[3].speechParts)
+    }
+
+    @Test
+    fun testEllipsisAdjacentPunctuationAndConsecutiveEllipsisMerging() {
+        assertEquals(
+            listOf(
+                TtsSpeechPart.Speak("「可是"),
+                TtsSpeechPart.Pause(1000L)
+            ),
+            NovelChapterParser.buildSpeechParts("「可是……」")
+        )
+        assertEquals(
+            listOf(
+                TtsSpeechPart.Pause(1000L),
+                TtsSpeechPart.Speak("算了吧。」")
+            ),
+            NovelChapterParser.buildSpeechParts("「……算了吧。」")
+        )
+        assertEquals(
+            listOf(
+                TtsSpeechPart.Speak("他愣住了"),
+                TtsSpeechPart.Pause(1000L)
+            ),
+            NovelChapterParser.buildSpeechParts("他愣住了……？")
+        )
+        assertEquals(
+            listOf(
+                TtsSpeechPart.Speak("他停了下來"),
+                TtsSpeechPart.Pause(1000L),
+                TtsSpeechPart.Speak("然後轉身")
+            ),
+            NovelChapterParser.buildSpeechParts("他停了下來…，然後轉身")
+        )
+        assertEquals(
+            listOf(
+                TtsSpeechPart.Speak("第一句"),
+                TtsSpeechPart.Pause(1000L),
+                TtsSpeechPart.Speak("第二句")
+            ),
+            NovelChapterParser.buildSpeechParts("第一句……...第二句")
+        )
+        assertEquals(
+            listOf(
+                TtsSpeechPart.Speak("第一句"),
+                TtsSpeechPart.Pause(1000L),
+                TtsSpeechPart.Speak("第二句")
+            ),
+            NovelChapterParser.buildSpeechParts("第一句…，…第二句")
+        )
+    }
+
+    @Test
+    fun testSingleDecimalDotAndSingleMiddleDotNotTreatedAsPause() {
+        assertEquals(
+            listOf(TtsSpeechPart.Speak("圓周率約為 3.14。")),
+            NovelChapterParser.buildSpeechParts("圓周率約為 3.14。")
+        )
+        assertEquals(
+            listOf(TtsSpeechPart.Speak("亞歷山大·大帝率軍東征。")),
+            NovelChapterParser.buildSpeechParts("亞歷山大·大帝率軍東征。")
+        )
     }
 }

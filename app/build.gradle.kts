@@ -10,8 +10,8 @@ android {
         applicationId = "com.novel.reader"
         minSdk = 24
         targetSdk = 35
-        versionCode = 20261210
-        versionName = "2026.12.10"
+        versionCode = 20261216
+        versionName = "2026.12.16"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

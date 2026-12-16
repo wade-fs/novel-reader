@@ -92,6 +92,8 @@ class TtsReadingService : Service(), TextToSpeech.OnInitListener {
     private var tts: TextToSpeech? = null
     var isTtsReady = false
         private set
+    private var speakGeneration: Long = 0L
+    private var activeFinalUtteranceId: String? = null
 
     lateinit var repository: NovelRepository
         private set
@@ -865,13 +867,13 @@ class TtsReadingService : Service(), TextToSpeech.OnInitListener {
 
                 override fun onDone(utteranceId: String?) {
                     serviceScope.launch {
-                        handleUtteranceDone()
+                        handleUtteranceDone(utteranceId)
                     }
                 }
 
                 override fun onError(utteranceId: String?) {
                     serviceScope.launch {
-                        handleUtteranceDone()
+                        handleUtteranceDone(utteranceId)
                     }
                 }
             })
@@ -1097,6 +1099,8 @@ class TtsReadingService : Service(), TextToSpeech.OnInitListener {
      */
     fun pause() {
         playbackState = PlaybackState.PAUSED
+        speakGeneration++
+        activeFinalUtteranceId = null
         tts?.stop()
         pauseSilentAudio()
         updateMediaSessionActiveState()
@@ -1113,6 +1117,8 @@ class TtsReadingService : Service(), TextToSpeech.OnInitListener {
      */
     fun stop() {
         playbackState = PlaybackState.IDLE
+        speakGeneration++
+        activeFinalUtteranceId = null
         tts?.stop()
         stopSilentAudio()
         unregisterVolumeReceiver()
@@ -1391,11 +1397,42 @@ class TtsReadingService : Service(), TextToSpeech.OnInitListener {
         notifySegmentChanged(currentSegmentIndex, segment)
         updateNotification()
 
-        val utteranceId = "seg_${currentChapterIndex}_$currentSegmentIndex"
-        tts?.speak(segment.speechText, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
+        val parts = segment.speechParts.ifEmpty { NovelChapterParser.buildSpeechParts(segment.speechText) }
+        if (parts.isEmpty()) {
+            val gen = ++speakGeneration
+            activeFinalUtteranceId = null
+            serviceScope.launch {
+                if (playbackState == PlaybackState.PLAYING && speakGeneration == gen) {
+                    advanceAfterCurrentSegment()
+                }
+            }
+            return
+        }
+
+        val t = tts ?: return
+        val gen = ++speakGeneration
+        activeFinalUtteranceId = "seg_${gen}_${currentChapterIndex}_${currentSegmentIndex}_${parts.lastIndex}"
+
+        parts.forEachIndexed { partIdx, part ->
+            val queueMode = if (partIdx == 0) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
+            val utteranceId = "seg_${gen}_${currentChapterIndex}_${currentSegmentIndex}_$partIdx"
+            when (part) {
+                is TtsSpeechPart.Speak -> t.speak(part.text, queueMode, null, utteranceId)
+                is TtsSpeechPart.Pause -> t.playSilentUtterance(part.durationMs, queueMode, utteranceId)
+            }
+        }
     }
 
-    private fun handleUtteranceDone() {
+    private fun handleUtteranceDone(utteranceId: String?) {
+        if (playbackState != PlaybackState.PLAYING) return
+        val expectedId = activeFinalUtteranceId ?: return
+        if (utteranceId != expectedId) return
+
+        activeFinalUtteranceId = null
+        advanceAfterCurrentSegment()
+    }
+
+    private fun advanceAfterCurrentSegment() {
         if (playbackState != PlaybackState.PLAYING) return
 
         if (currentSegmentIndex < currentSegments.size - 1) {
