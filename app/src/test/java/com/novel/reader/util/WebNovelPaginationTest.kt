@@ -404,4 +404,29 @@ class WebNovelPaginationTest {
         assertTrue(res5 is WebHtmlFetchResult.Error)
         assertEquals(listOf("http://example.com/book"), tried5)
     }
+
+    @Test
+    fun testFooterWarmTipRemovedWithFollowingParagraphs() {
+        val html = """
+            <html><head><title>第1章</title></head><body>
+              <h1>第1章</h1>
+              <div class="content">
+                <p>這是第一段正文，內容足夠長。</p>
+                <p>這是第二段正文，內容也足夠長。</p>
+                <p><span>溫馨提示：</span>網站已改版，請記得收藏新網址。</p>
+                <p>第二行提示，與正文無關。</p>
+              </div>
+            </body></html>
+        """.trimIndent()
+        val ch = WebNovelParser.parseChapter(html, "https://www.novel543.com/0511657136/8096_1.html")
+        assertEquals(listOf("這是第一段正文，內容足夠長。", "這是第二段正文，內容也足夠長。"), ch.bodyParagraphs)
+
+        val inline = """
+            <html><body><h1>第2章</h1><div class="content">
+              <p>正文最後一句。溫馨提示：請加入書架。</p>
+            </div></body></html>
+        """.trimIndent()
+        val ch2 = WebNovelParser.parseChapter(inline, "https://www.novel543.com/0511657136/8096_2.html")
+        assertEquals(listOf("正文最後一句。"), ch2.bodyParagraphs)
+    }
 }

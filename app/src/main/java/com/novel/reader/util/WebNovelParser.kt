@@ -61,6 +61,8 @@ object WebNovelParser {
         Regex("""^[\s;；,，·•\-_=*~]+$""")
     )
 
+    private val FOOTER_TIP_REGEX = Regex("""[\[【(（]?\s*(?:溫馨提示|温馨提示)\s*[\]】)）]?\s*[:：]""")
+
     private val PAGE_FRACTION_REGEX = Regex("""[\(（\[【]\s*(\d+)\s*/\s*(\d+)\s*[\)）\]】]""")
     private val TRAILING_PAGE_FRACTION_REGEX = Regex("""\s*[\(（\[【]\s*\d+\s*/\s*\d+\s*[\)）\]】]\s*$""")
     private val INLINE_NEXT_URL_REGEX = Regex("""(?:var\s+nextUrl|next_page)\s*=\s*['"]([^'"]+)['"]""", RegexOption.IGNORE_CASE)
@@ -545,8 +547,7 @@ object WebNovelParser {
             parseGenericChapterBody(doc)
         }
 
-        val cleanedParagraphs = rawParagraphs
-            .map { cleanParagraphText(it) }
+        val cleanedParagraphs = truncateFooterTip(rawParagraphs.map { cleanParagraphText(it) })
             .filter { it.isNotBlank() && !isAdParagraph(it) }
 
         return ChapterContent(
@@ -702,6 +703,20 @@ object WebNovelParser {
 
         walk(element)
         flush()
+        return paragraphs
+    }
+
+    /**
+     * 章尾「溫馨提示：…」（例如 novel543 的加入書架提示）整段移除：
+     * 從以「溫馨提示」開頭的段落起，連同其後所有段落一併截斷；
+     * 若提示接在正文同一段尾端，只截掉提示及其後文字。
+     */
+    private fun truncateFooterTip(paragraphs: List<String>): List<String> {
+        for ((i, p) in paragraphs.withIndex()) {
+            val m = FOOTER_TIP_REGEX.find(p) ?: continue
+            val head = p.substring(0, m.range.first).trim()
+            return if (head.isEmpty()) paragraphs.take(i) else paragraphs.take(i) + head
+        }
         return paragraphs
     }
 
