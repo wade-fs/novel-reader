@@ -15,10 +15,11 @@ class BookListBottomSheetDialogFragment(
     private val getCurrentBookId: () -> String?,
     private val onSelectBook: (BookEntry) -> Unit,
     private val onDeleteBook: (BookEntry) -> Unit,
+    private val onRedownloadBook: (BookEntry) -> Unit,
     private val onAddBook: () -> Unit
 ) : BottomSheetDialogFragment() {
 
-    constructor() : this({ emptyList() }, { null }, {}, {}, {})
+    constructor() : this({ emptyList() }, { null }, {}, {}, {}, {})
 
     private var _binding: BottomSheetBookListBinding? = null
     private val binding get() = _binding!!
@@ -52,6 +53,9 @@ class BookListBottomSheetDialogFragment(
             },
             onShowBookInfo = { book ->
                 showBookInfoDialog(book)
+            },
+            onRedownloadBook = { book ->
+                confirmRedownload(book)
             },
             onDeleteBook = { book ->
                 confirmDelete(book)
@@ -101,6 +105,18 @@ class BookListBottomSheetDialogFragment(
                 confirmDelete(book)
             }
             .setNegativeButton("關閉", null)
+            .show()
+    }
+
+    private fun confirmRedownload(book: BookEntry) {
+        MaterialAlertDialogBuilder(requireContext())
+            .setTitle(getString(com.novel.reader.R.string.redownload_book))
+            .setMessage("將從原始來源重新下載「${book.title}」並更新章節（閱讀進度會保留）。\n\n${book.sourceUriOrUrl}")
+            .setPositiveButton("重新下載") { _, _ ->
+                dismiss()
+                onRedownloadBook(book)
+            }
+            .setNegativeButton("取消", null)
             .show()
     }
 

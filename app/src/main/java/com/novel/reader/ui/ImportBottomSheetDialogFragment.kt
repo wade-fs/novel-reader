@@ -22,7 +22,8 @@ class ImportBottomSheetDialogFragment(
     private val onWebBookImported: (result: WebBookImportResult.Success) -> Unit,
     private val onOpenWebBrowser: (url: String) -> Unit,
     private val onPickArchive: () -> Unit,
-    private val onPickDirectory: () -> Unit
+    private val onPickDirectory: () -> Unit,
+    private val initialUrl: String = ""
 ) : BottomSheetDialogFragment() {
 
     constructor() : this({}, {}, {}, {}, {})
@@ -48,6 +49,12 @@ class ImportBottomSheetDialogFragment(
 
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         super.onViewCreated(view, savedInstanceState)
+
+        // 預填正在閱讀書籍的來源網址（聚焦時全選，直接貼上或輸入即可取代）
+        if (initialUrl.isNotBlank()) {
+            binding.etGithubUrl.setText(initialUrl)
+            binding.etGithubUrl.setSelectAllOnFocus(true)
+        }
 
         // 貼上剪貼簿
         binding.btnPasteClipboard.setOnClickListener {

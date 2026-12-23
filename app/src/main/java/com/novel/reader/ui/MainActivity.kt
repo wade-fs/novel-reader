@@ -37,11 +37,13 @@ import com.novel.reader.model.*
 import com.novel.reader.repository.NovelRepository
 import com.novel.reader.service.TtsReadingService
 import com.novel.reader.util.BookLibraryManager
+import com.novel.reader.util.GitHubHelper
 import com.novel.reader.util.GitHubLoadResult
 import com.novel.reader.util.ReadingProgressManager
 import com.novel.reader.util.SavedReadingProgress
 import com.novel.reader.util.ThemeManager
 import com.novel.reader.util.WebBookImportResult
+import com.novel.reader.util.WebNovelFetcher
 import kotlinx.coroutines.launch
 import java.io.File
 
@@ -589,6 +591,9 @@ class MainActivity : AppCompatActivity(),
             onDeleteBook = { entry ->
                 handleDeleteBook(entry)
             },
+            onRedownloadBook = { entry ->
+                redownloadBook(entry)
+            },
             onAddBook = {
                 showImportSheet()
             }
@@ -597,6 +602,13 @@ class MainActivity : AppCompatActivity(),
     }
 
     private fun showImportSheet() {
+        val currentId = ttsService?.currentNovelId?.ifBlank { null }
+            ?: bookLibraryManager.getLastActiveBookId()
+        val currentUrl = currentId
+            ?.let { bookLibraryManager.getBookById(it) }
+            ?.takeIf { BookListAdapter.isRedownloadable(it) }
+            ?.sourceUriOrUrl
+            .orEmpty()
         val sheet = ImportBottomSheetDialogFragment(
             onImportSuccess = { result ->
                 handleGitHubImportSuccess(result)
@@ -619,7 +631,8 @@ class MainActivity : AppCompatActivity(),
             },
             onPickDirectory = {
                 openDocumentTreeLauncher.launch(null)
-            }
+            },
+            initialUrl = currentUrl
         )
         sheet.show(supportFragmentManager, "ImportSheet")
     }
@@ -695,6 +708,91 @@ class MainActivity : AppCompatActivity(),
             novelId = entry.id,
             novelTitle = entry.title
         )
+    }
+
+    /**
+     * 依書單記錄的來源網址重新下載：GitHub 重新抓取專案；網路小說重新解析目錄。
+     * 失敗時保留原書；若為目前閱讀中的書，成功後重新載入並保留進度。
+     */
+    private fun redownloadBook(entry: BookEntry) {
+        val url = entry.sourceUriOrUrl
+        if (url.isNullOrBlank()) {
+            Toast.makeText(this, "此書沒有記錄來源，無法重新下載", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val wasCurrent = (ttsService?.currentNovelId == entry.id)
+        Toast.makeText(this, "正在重新下載「${entry.title}」...", Toast.LENGTH_SHORT).show()
+
+        lifecycleScope.launch {
+            val chapterCount: Int
+            var newTitle = entry.title
+            var newMeta: BookMetadata? = null
+            var newPath = entry.localPath
+
+            when (entry.sourceType) {
+                BookSourceType.GITHUB_TREE, BookSourceType.GITHUB_SINGLE -> {
+                    val info = GitHubHelper.parseUrl(url)
+                    if (info == null) {
+                        Toast.makeText(this@MainActivity, "來源網址無效：$url", Toast.LENGTH_LONG).show()
+                        return@launch
+                    }
+                    val result = if (info.isSingleFile) {
+                        GitHubHelper.downloadSingleChapter(this@MainActivity, info)
+                    } else {
+                        GitHubHelper.downloadTreeFolder(this@MainActivity, info)
+                    }
+                    when (result) {
+                        is GitHubLoadResult.Success -> {
+                            chapterCount = result.chapters.size
+                            newTitle = result.title
+                            newMeta = result.metadata
+                            newPath = result.localDirPath
+                        }
+                        is GitHubLoadResult.Error -> {
+                            Toast.makeText(this@MainActivity, "重新下載失敗：${result.message}", Toast.LENGTH_LONG).show()
+                            return@launch
+                        }
+                    }
+                }
+                BookSourceType.WEB_NOVEL -> {
+                    when (val result = WebNovelFetcher.importFromUrlDirect(this@MainActivity, url)) {
+                        is WebBookImportResult.Success -> {
+                            chapterCount = result.chapters.size
+                            newTitle = result.title
+                            newMeta = result.metadata
+                            newPath = result.localDirPath
+                        }
+                        is WebBookImportResult.NeedsInteractiveWebView -> {
+                            Toast.makeText(this@MainActivity, result.reason, Toast.LENGTH_SHORT).show()
+                            openWebNovelBrowserForImport(result.url)
+                            return@launch
+                        }
+                        is WebBookImportResult.Error -> {
+                            Toast.makeText(this@MainActivity, "重新下載失敗：${result.message}", Toast.LENGTH_LONG).show()
+                            return@launch
+                        }
+                    }
+                }
+                else -> {
+                    Toast.makeText(this@MainActivity, "此來源不支援重新下載", Toast.LENGTH_SHORT).show()
+                    return@launch
+                }
+            }
+
+            var updated = entry.copy(
+                title = newTitle,
+                chapterCount = chapterCount,
+                localPath = newPath
+            )
+            newMeta?.let { updated = updated.withMetadata(it, newTitle) }
+            bookLibraryManager.addOrUpdateBook(updated)
+            Toast.makeText(
+                this@MainActivity,
+                "已更新「${updated.title}」（共 $chapterCount 章）",
+                Toast.LENGTH_SHORT
+            ).show()
+            if (wasCurrent) openBookEntry(updated, autoPlay = false)
+        }
     }
 
     private fun handleDeleteBook(entry: BookEntry) {

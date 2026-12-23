@@ -10,12 +10,14 @@ import com.google.android.material.button.MaterialButton
 import com.google.android.material.card.MaterialCardView
 import com.novel.reader.R
 import com.novel.reader.model.BookEntry
+import com.novel.reader.model.BookSourceType
 
 class BookListAdapter(
     private var books: List<BookEntry>,
     private var currentBookId: String?,
     private val onSelectBook: (BookEntry) -> Unit,
     private val onShowBookInfo: (BookEntry) -> Unit,
+    private val onRedownloadBook: (BookEntry) -> Unit,
     private val onDeleteBook: (BookEntry) -> Unit
 ) : RecyclerView.Adapter<BookListAdapter.ViewHolder>() {
 
@@ -91,8 +93,24 @@ class BookListAdapter(
         holder.btnInfo.setOnClickListener {
             onShowBookInfo(book)
         }
+        holder.btnRedownload.visibility = if (isRedownloadable(book)) View.VISIBLE else View.GONE
+        holder.btnRedownload.setOnClickListener {
+            onRedownloadBook(book)
+        }
         holder.btnDelete.setOnClickListener {
             onDeleteBook(book)
+        }
+    }
+
+    companion object {
+        /** 有記錄遠端來源（GitHub / 網路小說）的書籍才能重新下載 */
+        fun isRedownloadable(book: BookEntry): Boolean {
+            return !book.sourceUriOrUrl.isNullOrBlank() && when (book.sourceType) {
+                BookSourceType.GITHUB_TREE,
+                BookSourceType.GITHUB_SINGLE,
+                BookSourceType.WEB_NOVEL -> true
+                else -> false
+            }
         }
     }
 
@@ -104,6 +122,7 @@ class BookListAdapter(
         val tvExtra: TextView = itemView.findViewById(R.id.tvBookExtra)
         val tvCurrentBadge: TextView = itemView.findViewById(R.id.tvCurrentBadge)
         val btnInfo: MaterialButton = itemView.findViewById(R.id.btnBookInfo)
+        val btnRedownload: MaterialButton = itemView.findViewById(R.id.btnRedownloadBook)
         val btnDelete: MaterialButton = itemView.findViewById(R.id.btnDeleteBook)
     }
 }

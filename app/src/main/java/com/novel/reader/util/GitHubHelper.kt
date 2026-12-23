@@ -169,6 +169,49 @@ object GitHubHelper {
     suspend fun downloadSingleChapter(
         context: Context,
         info: GitHubUrlInfo
+    ): GitHubLoadResult {
+        val dir = File(context.filesDir, singleChapterBookId(info))
+        return withBackup(dir) { downloadSingleChapterImpl(context, info) }
+    }
+
+    private fun singleChapterBookId(info: GitHubUrlInfo): String {
+        val safeKey = "${info.owner}_${info.repo}_${info.path}"
+            .replace(Regex("""[^a-zA-Z0-9_\u4e00-\u9fa5]"""), "_")
+        return "gh_single_$safeKey"
+    }
+
+    private fun treeBookId(info: GitHubUrlInfo): String {
+        val safePath = info.path.replace(Regex("""[^a-zA-Z0-9_\u4e00-\u9fa5]"""), "_").ifEmpty { "all" }
+        return "gh_${info.owner}_${info.repo}_$safePath"
+    }
+
+    /**
+     * 重新下載時先把舊目錄改名備份；下載失敗則還原，成功才刪除備份，避免失敗導致原書遺失。
+     */
+    private suspend fun withBackup(
+        dir: File,
+        block: suspend () -> GitHubLoadResult
+    ): GitHubLoadResult {
+        val backup = File(dir.parentFile, dir.name + ".bak")
+        backup.deleteRecursively()
+        val hadOld = dir.exists() && dir.renameTo(backup)
+        val result = try {
+            block()
+        } catch (e: Exception) {
+            GitHubLoadResult.Error("下載發生錯誤: ${e.localizedMessage}")
+        }
+        if (result is GitHubLoadResult.Success) {
+            backup.deleteRecursively()
+        } else if (hadOld) {
+            dir.deleteRecursively()
+            backup.renameTo(dir)
+        }
+        return result
+    }
+
+    private suspend fun downloadSingleChapterImpl(
+        context: Context,
+        info: GitHubUrlInfo
     ): GitHubLoadResult = withContext(Dispatchers.IO) {
         try {
             val request = Request.Builder().url(info.rawFileUrl).build()
@@ -257,6 +300,15 @@ object GitHubHelper {
         context: Context,
         info: GitHubUrlInfo,
         onProgress: (message: String) -> Unit = {}
+    ): GitHubLoadResult {
+        val dir = File(context.filesDir, treeBookId(info))
+        return withBackup(dir) { downloadTreeFolderImpl(context, info, onProgress) }
+    }
+
+    private suspend fun downloadTreeFolderImpl(
+        context: Context,
+        info: GitHubUrlInfo,
+        onProgress: (message: String) -> Unit
     ): GitHubLoadResult = withContext(Dispatchers.IO) {
         try {
             onProgress("正在連線至 GitHub 下載專案資料...")
